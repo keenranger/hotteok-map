@@ -1,0 +1,124 @@
+name: Site checks, TEST and Pages
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: site-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'push' || github.ref != 'refs/heads/main' }}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    outputs:
+      revision: ${{ steps.revision.outputs.sha }}
+      artifact-digest: ${{ steps.artifact.outputs.artifact-digest }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm check
+      - run: pnpm test
+      - run: pnpm build
+      - name: Record exact source and file digests
+        id: revision
+        shell: bash
+        run: |
+          revision=$(git rev-parse HEAD)
+          echo "sha=$revision" >> "$GITHUB_OUTPUT"
+          jq -n --arg revision "$revision" --arg run "$GITHUB_RUN_ID" '{revision: $revision, run: $run}' > dist/revision.json
+          cd dist
+          find . -type f -print0 | sort -z | xargs -0 sha256sum > "$RUNNER_TEMP/site-SHA256SUMS"
+          cp "$RUNNER_TEMP/site-SHA256SUMS" SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        id: artifact
+        with:
+          name: site-${{ steps.revision.outputs.sha }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 14
+      - name: Record reproducible artifact identity
+        env:
+          REVISION: ${{ steps.revision.outputs.sha }}
+          DIGEST: ${{ steps.artifact.outputs.artifact-digest }}
+        run: |
+          {
+            echo "Source revision: $REVISION"
+            echo "Artifact: site-$REVISION"
+            echo "Artifact SHA-256: $DIGEST"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  test-runtime:
+    name: Isolated TEST runtime at /hotteok-map/
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: site-${{ needs.build.outputs.revision }}
+          path: test-root/hotteok-map
+      - name: Verify downloaded files and served bytes
+        shell: bash
+        env:
+          EXPECTED_REVISION: ${{ needs.build.outputs.revision }}
+        run: |
+          cd test-root/hotteok-map
+          sha256sum -c SHA256SUMS
+          test "$(jq -r .revision revision.json)" = "$EXPECTED_REVISION"
+          cd ../..
+          python3 -m http.server 4173 --bind 127.0.0.1 --directory test-root > /tmp/hotteok-test-server.log 2>&1 &
+          server_pid=$!
+          trap 'kill "$server_pid"' EXIT
+          curl --fail --silent --retry 10 --retry-connrefused --retry-delay 1 http://127.0.0.1:4173/hotteok-map/ -o /tmp/served-index.html
+          cmp test-root/hotteok-map/index.html /tmp/served-index.html
+          while IFS= read -r -d '' file; do
+            relative=${file#test-root/hotteok-map/}
+            curl --fail --silent "http://127.0.0.1:4173/hotteok-map/$relative" -o /tmp/hotteok-served-file
+            cmp "$file" /tmp/hotteok-served-file
+          done < <(find test-root/hotteok-map -type f -print0)
+          {
+            echo "TEST passed: http://127.0.0.1:4173/hotteok-map/ on isolated runner"
+            echo "Served revision: $EXPECTED_REVISION; every static file matched downloaded artifact bytes."
+            echo "This job proves HTTP serving and artifact identity. Browser interaction is a separate gate."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  pages-package:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [build, test-runtime]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: site-${{ needs.build.outputs.revision }}
+          path: dist
+      - uses: actions/upload-pages-artifact@v4
+        with:
+          path: dist
+
+  deploy-pages:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: pages-package
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/deploy-pages@v4
+        id: deployment
